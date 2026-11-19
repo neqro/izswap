@@ -1,0 +1,7 @@
+Just shipped IzSwap ⇄ a testnet swap on @GIWA_by_Upbit Sepolia, built with the @AmmoraHQ SDK.
+
+Swap ETH ↔ $tAMM and Ammora launch tokens. Live quotes, slippage, exact approvals, simulated swaps, signed in your own wallet. No backend.
+
+https://neqro.github.io/izswap/
+
+#Ammora #GIWA

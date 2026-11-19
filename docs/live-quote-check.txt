@@ -1,0 +1,83 @@
+# Live read-only check, 2026-11-19T11:38Z, @ammora-protocol/sdk 0.3.10. No transaction sent, no private key used.
+chain 91342, verificationBlock 41743103, aggregation curves 6, direct pools 22
+{
+ "label": "ETH -> GIWA",
+ "ok": true,
+ "tokenIn": "ETH 0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE",
+ "tokenOut": "GIWA 0x72212091C0f096014252dcAF3Dad4821DFF9144A",
+ "amountIn": "0.0001 ETH",
+ "expectedOut": "358795.639769895 GIWA",
+ "minimumOut_1pct": "355207.683372196 GIWA",
+ "provider": "ammora-aggregation-v1",
+ "executionTarget": "0x176d8c2b26C6373Ba7c9dd5ed8E1a626caf2f206",
+ "hops": [
+  "dbc:0xCD3CDb830Fe30293684831a7fEda00915D607Ec7"
+ ],
+ "approvals": 0,
+ "quoteBlock": "41743122"
+}
+{
+ "label": "GIWA -> ETH (reverse)",
+ "ok": true,
+ "tokenIn": "GIWA 0x72212091C0f096014252dcAF3Dad4821DFF9144A",
+ "tokenOut": "ETH 0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE",
+ "amountIn": "179397.819884947 GIWA",
+ "expectedOut": "0.000049028202734838 ETH",
+ "minimumOut_1pct": "0.000048537920707489 ETH",
+ "provider": "ammora-aggregation-v1",
+ "executionTarget": "0x176d8c2b26C6373Ba7c9dd5ed8E1a626caf2f206",
+ "hops": [
+  "dbc:0xCD3CDb830Fe30293684831a7fEda00915D607Ec7"
+ ],
+ "approvals": 1,
+ "quoteBlock": "41743140"
+}
+{
+ "label": "WETH -> GIWA",
+ "ok": true,
+ "tokenIn": "WETH 0x4200000000000000000000000000000000000006",
+ "tokenOut": "GIWA 0x72212091C0f096014252dcAF3Dad4821DFF9144A",
+ "amountIn": "0.0001 WETH",
+ "expectedOut": "358795.639769895 GIWA",
+ "minimumOut_1pct": "355207.683372196 GIWA",
+ "provider": "ammora-aggregation-v1",
+ "executionTarget": "0x176d8c2b26C6373Ba7c9dd5ed8E1a626caf2f206",
+ "hops": [
+  "dbc:0xCD3CDb830Fe30293684831a7fEda00915D607Ec7"
+ ],
+ "approvals": 1,
+ "quoteBlock": "41743157"
+}
+{
+ "label": "ETH -> tAMM via aggregation router (expected: blocked by aggregation token policy)",
+ "ok": false,
+ "code": "ARLORA_CONTRACT_UNSUPPORTED_TOKEN",
+ "message": "input or output token requires aggregation policy review",
+ "details": {
+  "tokenIn": "0x4200000000000000000000000000000000000006",
+  "tokenOut": "0x10B3Cc2fc981277Ada576891CF649D0ABA768B06"
+ }
+}
+{
+ "label": "ETH -> tAMM (ARL V5 pool, SDK native router)",
+ "ok": true,
+ "pool": "0x1EF92A6a9BB4bBed2b385Dd5E688F88e7965BCf8",
+ "router": "0x4FC91b90087288520A7bB4aA7Ab5441bb4E9C496",
+ "amountIn": "0.0001 ETH",
+ "expectedOut": "0.043692 tAMM",
+ "minimumOut_1pct": "0.043255 tAMM",
+ "quoteBlock": "41743181",
+ "simulated": "eth_call OK"
+}
+{
+ "label": "tAMM -> ETH (ARL V5 pool, SDK native router)",
+ "ok": true,
+ "pool": "0x1EF92A6a9BB4bBed2b385Dd5E688F88e7965BCf8",
+ "router": "0x4FC91b90087288520A7bB4aA7Ab5441bb4E9C496",
+ "amountIn": "0.043692 tAMM",
+ "expectedOut": "0.00009800896179907 ETH",
+ "minimumOut_1pct": "0.000097028872181079 ETH",
+ "quoteBlock": "41743193",
+ "simulated": "skipped (sell needs the caller's router allowance)"
+}
+No transaction was sent. No private key was used.
