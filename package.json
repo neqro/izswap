@@ -10,7 +10,9 @@
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview",
     "pools:snapshot": "tsx scripts/build-pool-snapshot.ts",
-    "verify:quote": "tsx scripts/verify-quote.ts"
+    "verify:quote": "tsx scripts/verify-quote.ts",
+    "time:quotes": "tsx scripts/time-quotes.ts buy:0.0001 buy:0.01 buy:0.1 buy:1 sell:1000",
+    "time:routes": "tsx scripts/time-routes.ts"
   },
   "dependencies": {
     "@ammora-protocol/sdk": "0.3.10",

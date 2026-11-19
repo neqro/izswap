@@ -16,7 +16,7 @@ import type { PoolSnapshot } from "../src/lib/pools.ts";
 import snapshotJson from "../src/data/pools.json" with { type: "json" };
 
 const snapshot = snapshotJson as unknown as PoolSnapshot;
-const client = createPublicClient({ chain: giwaSepolia, transport: pacedHttp(RPC_URL, 80) });
+const client = createPublicClient({ chain: giwaSepolia, transport: pacedHttp(RPC_URL) });
 const chainId = await client.getChainId();
 if (chainId !== giwaSepolia.id) throw new Error(`wrong chain ${chainId}`);
 

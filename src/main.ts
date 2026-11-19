@@ -27,7 +27,14 @@ declare global {
 
 const SDK_VERSION = "0.3.10";
 const snapshot = snapshotJson as unknown as PoolSnapshot;
-const publicClient = createPublicClient({ chain: giwaSepolia, transport: pacedHttp(RPC_URL, 60) }) as PublicClient;
+/**
+ * All reads go to GIWA's public RPC, never to the wallet provider. Two independent lanes:
+ * quotes/balances use the high-priority lane; the background pool scan and metadata checks use
+ * the low lane of the same rate budget, so they can never queue in front of a quote.
+ */
+const publicClient = createPublicClient({ chain: giwaSepolia, transport: pacedHttp(RPC_URL, { lane: "high" }) }) as PublicClient;
+const bgClient = createPublicClient({ chain: giwaSepolia, transport: pacedHttp(RPC_URL, { lane: "low" }) }) as PublicClient;
+const QUOTE_TIMEOUT_MS = 15_000;
 
 // ---------------------------------------------------------------- state
 const state = {
@@ -50,11 +57,15 @@ const state = {
   tammAt: 0,
   quoteErr: "" as string,
   quoting: false,
+  /** inputs (pair + amount + slippage + account) the shown quote belongs to */
+  quoteKey: "",
+  connecting: false,
   busy: false,
   balances: {} as Record<string, bigint>,
   picking: null as "from" | "to" | null,
 };
 let quoteSeq = 0;
+(window as any).__iz = state; // read-only debugging handle
 let quoteTimer: number | undefined;
 
 // ---------------------------------------------------------------- helpers
@@ -82,8 +93,11 @@ const friendlyError = (e: any): string => {
   const code = e?.code ?? e?.cause?.code;
   const msg = String(e?.shortMessage ?? e?.message ?? e);
   if (code === 4001 || /user rejected|denied|rejected the request/i.test(msg)) return "You rejected the request in your wallet. Nothing was sent.";
+  if (code === -32001 || code === -32002 || /already processing|already pending|Already processing connect/i.test(msg)) return "Your wallet already has a connection request open. Open the wallet extension and approve (or reject) it there; quotes keep working meanwhile.";
+  if (e?.name === "QuoteTimeout") return "The quote took longer than 15 s (the public GIWA RPC is slow right now). Retrying automatically; you can also press ↻ Refresh.";
   if (/NATIVE_ROUTE_UNAVAILABLE/.test(String(code))) return "The SDK could not verify the tAMM pool's native router at this block (it may be paused or re-pinned), so it refuses to route. Nothing was sent.";
   if (/INSUFFICIENT_BALANCE/.test(String(code))) return "Your balance is too low for this amount (keep a little ETH for gas).";
+  if (/PriceOutsideCurve|exceeds.*(liquidity|curve)|curve.*(bound|complete)/i.test(msg)) return "This amount is more than the pool's curve can fill right now. Try a smaller amount.";
   if (isAmmoraError?.(e) || typeof code === "string") {
     if (/UNSUPPORTED_TOKEN/.test(code)) return "This token is not on Ammora's reviewed aggregation allowlist yet, so the SDK refuses to route it. Try another pair.";
     if (/ROUTE_UNAVAILABLE/.test(code)) return "No reviewed Ammora route exists for this pair right now. Try a token with a registered Ammora pool (e.g. GIWA, GWT, SNOT).";
@@ -131,6 +145,7 @@ $("app").innerHTML = `
     </div>
     <button class="btn swap-btn" id="swapBtn" disabled>Loading Ammora routes…</button>
     <div class="msg" id="msg"></div>
+    <div class="msg" id="walletMsg"></div>
   </section>
   <aside class="side">
     <div class="card">
@@ -172,6 +187,13 @@ $("app").innerHTML = `
 // ---------------------------------------------------------------- UI updates
 const showMsg = (kind: "err" | "info" | "ok" | "", html = "") => {
   const m = $("msg");
+  m.className = `msg ${kind ? `${kind} show` : ""}`;
+  m.innerHTML = html;
+};
+
+/** Wallet problems live in their own line so they never hide or block a quote. */
+const showWalletMsg = (kind: "err" | "info" | "", html = "") => {
+  const m = $("walletMsg");
   m.className = `msg ${kind ? `${kind} show` : ""}`;
   m.innerHTML = html;
 };
@@ -229,7 +251,7 @@ const renderQuote = () => {
   const q = state.quote;
   const rows = $("quoteRows");
   const tIn = tok(state.from), tOut = tok(state.to);
-  if (state.quoting && !q) {
+  if (state.quoting && !q && !state.tammPlan) {
     rows.innerHTML = `<div class="row"><span>Quote</span><span><span class="spin"></span> fetching from Ammora…</span></div>`;
     ($("amountOut") as HTMLInputElement).value = "";
     return;
@@ -265,7 +287,7 @@ const renderButton = () => {
   const tIn = tok(state.from);
   if (state.busy) return set("Confirm in your wallet…", false);
   if (!state.routesReady && !state.tammPlan) return set("Loading Ammora routes…", false);
-  if (!state.account) return set("Connect wallet", true);
+  if (!state.account) return set(state.connecting ? "Connecting… (check your wallet)" : "Connect wallet", !state.connecting);
   if (state.walletChain !== CHAIN_ID) return set("Switch to GIWA Sepolia", true);
   if (!state.amount || Number(state.amount) <= 0) return set("Enter an amount", false);
   if (tIn) {
@@ -307,48 +329,119 @@ const refreshBalances = async () => {
   renderTokens(); renderButton();
 };
 
+const inputKey = () => `${state.from}|${state.to}|${state.amount}|${state.slippageBps}|${state.account ?? ""}`;
 const requestQuote = (delay = 450) => {
   window.clearTimeout(quoteTimer);
-  quoteTimer = window.setTimeout(runQuote, delay);
+  // Inputs changed: hide the old numbers right away (while debouncing) so they can never be mistaken for the new amount.
+  if (inputKey() !== state.quoteKey && (state.quote || state.tammPlan || state.quoteErr)) {
+    state.quote = null; state.tammPlan = null; state.quoteErr = ""; state.quoteKey = ""; showMsg("");
+    if (state.amount && Number(state.amount) > 0) state.quoting = true;
+    renderAll();
+  }
+  quoteTimer = window.setTimeout(() => { void runQuote(); }, delay);
+};
+
+class QuoteTimeout extends Error { override name = "QuoteTimeout"; }
+const withTimeout = <T,>(p: Promise<T>, ms = QUOTE_TIMEOUT_MS) =>
+  new Promise<T>((resolve, reject) => {
+    const t = window.setTimeout(() => reject(new QuoteTimeout("quote timed out")), ms);
+    p.then((v) => { window.clearTimeout(t); resolve(v); }, (e) => { window.clearTimeout(t); reject(e); });
+  });
+
+const isTammAddr = (a: Address) => a.toLowerCase() === TAMM_ADDRESS.toLowerCase();
+const isCapacityError = (e: any) => /ROUTE_UNAVAILABLE/.test(String(e?.code)) || /PriceOutsideCurve|exceeds.*(liquidity|curve)/i.test(String(e?.shortMessage ?? e?.message ?? ""));
+let timeoutRetries = 0;
+
+/** Quote with the connected account only when it can actually pay; otherwise price it with the SDK's funded quote caller. */
+const tammAccountFor = (side: "buy" | "sell", amountIn: bigint) => {
+  if (!state.account) return null;
+  const bal = state.balances[(side === "buy" ? NATIVE : TAMM_ADDRESS).toLowerCase()];
+  const need = side === "buy" ? amountIn + 20_000_000_000_000n : amountIn;
+  return bal !== undefined && bal >= need ? state.account : null;
+};
+
+const fetchQuote = async (amountIn: bigint): Promise<{ tamm?: TammPlan; route?: AmmoraRouteQuote }> => {
+  if ([state.from, state.to].some(isTammAddr)) {
+    const side = state.from === NATIVE ? "buy" : "sell";
+    return { tamm: await planTamm(publicClient, { side, amountIn, slippageBps: state.slippageBps, account: tammAccountFor(side, amountIn) }) };
+  }
+  return { route: await getQuote(state.routes!, { tokenIn: state.from, tokenOut: state.to, amountIn, slippageBps: state.slippageBps, recipient: state.account ?? undefined }) };
+};
+
+/**
+ * When an amount cannot be filled, look for the largest amount that can (bounded: ~6 quotes, cancelled
+ * the moment inputs change). Runs after the message is already on screen, so it never delays it.
+ */
+const probeMax = async (seq: number, amountIn: bigint, tIn: UiToken) => {
+  let ok = 0n, bad = amountIn;
+  for (let i = 0; i < 3 && ok === 0n; i++) {
+    const tryAmt = bad / 10n;
+    if (tryAmt === 0n) break;
+    try { await withTimeout(fetchQuote(tryAmt)); ok = tryAmt; } catch (e) { if (!isCapacityError(e)) return; bad = tryAmt; }
+    if (seq !== quoteSeq) return;
+  }
+  if (ok === 0n) { if (seq === quoteSeq) showMsg("err", esc(`${state.quoteErr} Even ${fmt(bad, tIn.decimals)} ${tIn.symbol} has no route right now; this pool may be full or paused.`)); return; }
+  for (let i = 0; i < 3; i++) {
+    const mid = (ok + bad) / 2n;
+    try { await withTimeout(fetchQuote(mid)); ok = mid; } catch (e) { if (!isCapacityError(e)) break; bad = mid; }
+    if (seq !== quoteSeq) return;
+  }
+  if (seq !== quoteSeq) return;
+  showMsg("err", `${esc(state.quoteErr)} <b>Max that fills now: about ${fmt(ok, tIn.decimals)} ${esc(tIn.symbol)}.</b> <button class="max" id="useMaxFill" data-v="${formatUnits(ok, tIn.decimals)}">Use it</button>`);
 };
 
 const runQuote = async () => {
-  const seq = ++quoteSeq;
-  state.quote = null; state.tammPlan = null; state.quoteErr = "";
   const tIn = tok(state.from), tOut = tok(state.to);
-  const tammPair = [state.from, state.to].some((a) => a.toLowerCase() === TAMM_ADDRESS.toLowerCase());
-  if ((!state.routes && !tammPair) || !tIn || !tOut || !state.amount || Number(state.amount) <= 0) { state.quoting = false; showMsg(""); renderAll(); return; }
-  if (state.from.toLowerCase() === state.to.toLowerCase()) { showMsg("err", "Pick two different tokens."); renderAll(); return; }
+  const key = inputKey();
+  const sameInputs = key === state.quoteKey;
+  if (sameInputs && state.quoting) return; // identical request already in flight
+  const seq = ++quoteSeq;
+  state.quoteKey = key;
+  // Inputs changed: drop the old quote immediately. Same inputs (auto-refresh): keep showing it until the new one lands.
+  if (!sameInputs) { state.quote = null; state.tammPlan = null; timeoutRetries = 0; }
+  state.quoteErr = "";
+  const tammPair = [state.from, state.to].some(isTammAddr);
+  if (!tIn || !tOut || !state.amount || Number(state.amount) <= 0) { state.quote = null; state.tammPlan = null; state.quoting = false; showMsg(""); renderAll(); return; }
+  if (state.from.toLowerCase() === state.to.toLowerCase()) { state.quoting = false; showMsg("err", "Pick two different tokens."); renderAll(); return; }
   const pair = [tIn.symbol, tOut.symbol].sort().join("/");
-  if (pair === "ETH/WETH") { showMsg("info", "ETH ↔ WETH is a 1:1 wrap, not a swap. Use the WETH contract or pick another token."); renderAll(); return; }
+  if (pair === "ETH/WETH") { state.quoting = false; showMsg("info", "ETH ↔ WETH is a 1:1 wrap, not a swap. Use the WETH contract or pick another token."); renderAll(); return; }
   let amountIn: bigint;
-  try { amountIn = parseUnits(state.amount, tIn.decimals); } catch { showMsg("err", `Use at most ${tIn.decimals} decimals for ${tIn.symbol}.`); renderAll(); return; }
-  const isTamm = [state.from, state.to].some((a) => a.toLowerCase() === TAMM_ADDRESS.toLowerCase());
-  if (isTamm) {
-    if (state.from !== NATIVE && state.to !== NATIVE) { showMsg("info", "tAMM trades against <b>ETH</b> only here: its pool is tAMM/WETH and IzSwap routes it through the SDK's V5 native router. Pick ETH on the other side."); renderAll(); return; }
-    state.quoting = true; renderAll();
-    try {
-      const p = await planTamm(publicClient, { side: state.from === NATIVE ? "buy" : "sell", amountIn, slippageBps: state.slippageBps, account: state.account });
-      if (seq !== quoteSeq) return;
-      state.tammPlan = p; state.tammAt = Date.now(); showMsg("");
-    } catch (e) {
-      if (seq !== quoteSeq) return;
-      state.quoteErr = friendlyError(e);
-      showMsg("err", esc(state.quoteErr));
-    } finally {
-      if (seq === quoteSeq) { state.quoting = false; renderAll(); }
-    }
-    return;
-  }
+  try { amountIn = parseUnits(state.amount, tIn.decimals); } catch { state.quoting = false; showMsg("err", `Use at most ${tIn.decimals} decimals for ${tIn.symbol}.`); renderAll(); return; }
+  if (tammPair && state.from !== NATIVE && state.to !== NATIVE) { state.quoting = false; showMsg("info", "tAMM trades against <b>ETH</b> only here: its pool is tAMM/WETH and IzSwap routes it through the SDK's V5 native router. Pick ETH on the other side."); renderAll(); return; }
+  if (!tammPair && !state.routes) { state.quoting = true; showMsg("info", "<span class=\"spin\"></span> Verifying the Ammora route deployment; your quote follows in a moment."); renderAll(); return; }
   state.quoting = true; renderAll();
+  const t0 = performance.now();
   try {
-    const q = await getQuote(state.routes!, { tokenIn: state.from, tokenOut: state.to, amountIn, slippageBps: state.slippageBps, recipient: state.account ?? undefined });
+    let r: Awaited<ReturnType<typeof fetchQuote>>;
+    try { r = await withTimeout(fetchQuote(amountIn)); }
+    catch (e: any) {
+      // ROUTE_UNAVAILABLE is "retryable" in the SDK: a dropped read inside a candidate looks the same as a full curve. Re-check once before blaming the amount.
+      if (!/ROUTE_UNAVAILABLE/.test(String(e?.code)) || seq !== quoteSeq) throw e;
+      await new Promise((res) => setTimeout(res, 600));
+      if (seq !== quoteSeq) return;
+      try { r = await withTimeout(fetchQuote(amountIn), Math.max(4_000, QUOTE_TIMEOUT_MS - (performance.now() - t0))); }
+      catch (e2: any) { throw e2?.name === "QuoteTimeout" ? e : e2; } // re-check ran out of time: report the original "no route"
+    }
     if (seq !== quoteSeq) return;
-    state.quote = q; showMsg("");
-  } catch (e) {
+    state.tammPlan = r.tamm ?? null; state.quote = r.route ?? null; state.tammAt = Date.now(); timeoutRetries = 0;
+    (window as any).__izLastQuoteMs = Math.round(performance.now() - t0);
+    showMsg("");
+  } catch (e: any) {
+    console.warn("quote failed", e);
     if (seq !== quoteSeq) return;
+    state.quote = null; state.tammPlan = null;
     state.quoteErr = friendlyError(e);
-    showMsg("err", esc(state.quoteErr));
+    (window as any).__izLastQuoteMs = Math.round(performance.now() - t0);
+    if (e?.name === "QuoteTimeout" && timeoutRetries < 1) { timeoutRetries++; requestQuote(1_500); }
+    else if (e?.name === "QuoteTimeout") state.quoteErr = "The GIWA RPC did not answer within 15 s, twice. It is probably overloaded; press ↻ Refresh in a moment.";
+    if (isCapacityError(e) && !tammPair) {
+      state.quoteErr = `No route can fill ${fmt(amountIn, tIn.decimals)} ${tIn.symbol} → ${tOut.symbol}: the amount is more than this curve can take right now (or the route is closed).`;
+      showMsg("err", `${esc(state.quoteErr)} <span class="spin"></span> Checking the largest amount that fills…`);
+      void probeMax(seq, amountIn, tIn);
+    } else if (/INSUFFICIENT_BALANCE/.test(String(e?.code)) && tammPair && !state.account) {
+      state.quoteErr = "That is more tAMM than the pool can price without your wallet. Connect your wallet (the quote then uses your own balance) or enter a smaller amount.";
+      showMsg("err", esc(state.quoteErr));
+    } else showMsg("err", esc(state.quoteErr));
   } finally {
     if (seq === quoteSeq) { state.quoting = false; renderAll(); }
   }
@@ -361,9 +454,12 @@ const buildRoutes = async () => {
       const { routes } = await createRouteClient(publicClient, state.pools, state.tokensMeta);
       state.routes = routes; state.routesReady = true;
       state.tokens = buildTokenList(state.pools, state.tokensMeta);
-      renderAll(); requestQuote(0);
+      renderAll();
+      // only (re)quote if the open request was waiting on the route client
+      if (![state.from, state.to].some(isTammAddr) && !state.quote) requestQuote(0);
       return;
     } catch (e) {
+      console.warn("route client init failed", e);
       if (attempt === 2) showMsg("err", `Could not initialise the Ammora route client: ${esc(friendlyError(e))}`);
       await new Promise((r) => setTimeout(r, 2500));
     }
@@ -373,20 +469,20 @@ const buildRoutes = async () => {
 /** Scan blocks after the bundled snapshot for new reviewed pools (bounded, read-only). */
 const syncNewPools = async () => {
   try {
-    const head = (await publicClient.getBlockNumber()) - 12n;
+    const head = (await bgClient.getBlockNumber()) - 12n;
     const from = state.syncedTo + 1n;
     if (head - from > 300_000n) { renderPoolInfo(); return false; } // snapshot too old: run `npm run pools:snapshot`
-    const fresh = await discoverSince(publicClient, from, head);
+    const fresh = await discoverSince(bgClient, from, head);
     let added = false;
     for (const p of fresh) {
       if (state.pools.some((x) => x.pool.toLowerCase() === p.pool.toLowerCase())) continue;
       for (const a of [p.baseToken, p.quoteToken]) {
         const k = a.toLowerCase();
         if (!state.tokensMeta[k]) {
-          try { state.tokensMeta[k] = { address: a, ...(await readTokenMeta(publicClient, a)), aggregationSupported: await isAggregationToken(publicClient, a) }; } catch { /* skip */ }
+          try { state.tokensMeta[k] = { address: a, ...(await readTokenMeta(bgClient, a)), aggregationSupported: await isAggregationToken(bgClient, a) }; } catch { /* skip */ }
         }
       }
-      if (p.model === "dbc") p.registered = await isCurveRegistered(publicClient, p.pool).catch(() => false);
+      if (p.model === "dbc") p.registered = await isCurveRegistered(bgClient, p.pool).catch(() => false);
       state.pools.push(p); added = true;
     }
     state.syncedTo = head; renderPoolInfo();
@@ -397,16 +493,18 @@ const syncNewPools = async () => {
 /** Confirm the pinned tAMM address still matches the SDK's TAMM_* constants. */
 const checkTamm = async () => {
   try {
-    const meta = await readTokenMeta(publicClient, TAMM_ADDRESS);
+    const meta = await readTokenMeta(bgClient, TAMM_ADDRESS);
     const t = tok(TAMM_ADDRESS);
     if (t && (meta.symbol !== t.symbol || meta.decimals !== t.decimals)) t.note = "On-chain metadata differs from the SDK constants";
-    state.tokensMeta[TAMM_ADDRESS.toLowerCase()] = { address: TAMM_ADDRESS, ...meta, aggregationSupported: await isAggregationToken(publicClient, TAMM_ADDRESS) };
+    state.tokensMeta[TAMM_ADDRESS.toLowerCase()] = { address: TAMM_ADDRESS, ...meta, aggregationSupported: await isAggregationToken(bgClient, TAMM_ADDRESS) };
   } catch { /* ignore */ }
 };
 
 // ---------------------------------------------------------------- wallet
+// The wallet is used only for accounts, chain and signing. Every read and quote goes to the public RPC.
 const chainHex = `0x${CHAIN_ID.toString(16)}`;
-const ensureChain = async () => {
+let chainSwitch: Promise<void> | null = null;
+const ensureChain = () => (chainSwitch ??= (async () => {
   const eth = window.ethereum!;
   try {
     await eth.request({ method: "wallet_switchEthereumChain", params: [{ chainId: chainHex }] });
@@ -419,7 +517,7 @@ const ensureChain = async () => {
     } else throw e;
   }
   state.walletChain = Number(await eth.request({ method: "eth_chainId" }));
-};
+})().finally(() => { chainSwitch = null; }));
 
 const setAccount = (a: string | undefined) => {
   state.account = a ? getAddress(a) : null;
@@ -431,7 +529,9 @@ const setAccount = (a: string | undefined) => {
   btn.className = state.account ? "btn ghost" : "btn";
   updateNet();
   state.balances = {};
-  refreshBalances(); renderAll();
+  renderAll();
+  // re-quote once balances are known (the tAMM plan uses your own address when you can pay)
+  void refreshBalances().then(() => requestQuote(0));
 };
 const updateNet = () => {
   const ok = state.walletChain === CHAIN_ID;
@@ -439,20 +539,42 @@ const updateNet = () => {
   $("netTxt").textContent = state.account && !ok ? "Wrong network" : "GIWA Sepolia";
 };
 
-const connect = async () => {
-  if (!window.ethereum) { showMsg("err", `No browser wallet found. Install MetaMask, Rabby or another EIP-1193 wallet, then reload.`); return; }
+/** Exactly one eth_requestAccounts in flight; a second click re-uses it instead of triggering -32001. */
+let connecting: Promise<void> | null = null;
+const connect = () => (connecting ??= (async () => {
+  if (!window.ethereum) { showWalletMsg("err", `No browser wallet found. Install MetaMask, Rabby or another EIP-1193 wallet, then reload.`); return; }
+  state.connecting = true; renderButton();
+  const btn = $("connectBtn") as HTMLButtonElement; btn.disabled = true; btn.textContent = "Connecting…";
   try {
-    const accounts = (await window.ethereum.request({ method: "eth_requestAccounts" })) as string[];
+    // already authorised? (silent, never opens a popup)
+    let accounts = (await window.ethereum.request({ method: "eth_accounts" })) as string[];
+    if (!accounts?.length) accounts = (await window.ethereum.request({ method: "eth_requestAccounts" })) as string[];
     state.walletChain = Number(await window.ethereum.request({ method: "eth_chainId" }));
-    if (state.walletChain !== CHAIN_ID) await ensureChain();
     setAccount(accounts[0]);
-    requestQuote(0);
-  } catch (e) { showMsg("err", esc(friendlyError(e))); }
+    showWalletMsg("");
+    if (state.walletChain !== CHAIN_ID) {
+      try { await ensureChain(); updateNet(); } catch (e) { showWalletMsg("err", esc(friendlyError(e))); }
+    }
+  } catch (e) {
+    showWalletMsg("err", esc(friendlyError(e)));
+  } finally {
+    state.connecting = false; btn.disabled = false;
+    if (!state.account) btn.textContent = "Connect wallet";
+    renderButton();
+  }
+})().finally(() => { connecting = null; }));
+
+/** On load: eth_accounts only (no popup, no eth_requestAccounts), so it can never collide with a click. */
+const silentReconnect = async () => {
+  try {
+    const accts = (await window.ethereum?.request({ method: "eth_accounts" })) as string[] | undefined;
+    if (accts?.length && !state.account) { state.walletChain = Number(await window.ethereum!.request({ method: "eth_chainId" })); setAccount(accts[0]); }
+  } catch { /* wallet problems never block quoting */ }
 };
 
 const swap = async () => {
   if (!state.account) return connect();
-  if (state.walletChain !== CHAIN_ID) { try { await ensureChain(); updateNet(); renderButton(); } catch (e) { showMsg("err", esc(friendlyError(e))); } return; }
+  if (state.walletChain !== CHAIN_ID) { try { await ensureChain(); updateNet(); renderButton(); } catch (e) { showWalletMsg("err", esc(friendlyError(e))); } return; }
   if (state.tammPlan && state.wallet) return swapTamm(state.tammPlan);
   if (!state.routes || !state.quote || !state.wallet) return;
   const q = state.quote;
@@ -537,7 +659,12 @@ const renderPicker = () => {
 };
 
 // ---------------------------------------------------------------- events
-$("connectBtn").onclick = () => (state.account ? undefined : connect());
+$("connectBtn").onclick = () => { if (!state.account) void connect(); };
+$("msg").onclick = (e) => {
+  const b = (e.target as HTMLElement).closest("#useMaxFill") as HTMLElement | null;
+  if (!b) return;
+  state.amount = b.dataset.v!; ($("amountIn") as HTMLInputElement).value = state.amount; renderButton(); requestQuote(0);
+};
 $("swapBtn").onclick = () => swap();
 $("refreshBtn").onclick = () => { requestQuote(0); refreshBalances(); };
 $("fromBtn").onclick = () => openPicker("from");
@@ -579,12 +706,14 @@ $("slip").onchange = (e) => {
   if (!Number.isFinite(pct) || pct <= 0 || pct > 10) { showMsg("err", "Slippage must be between 0.01% and 10%."); return; }
   state.slippageBps = Math.round(pct * 100); renderSlippage(); requestQuote(0);
 };
-window.ethereum?.on?.("accountsChanged", (a: string[]) => setAccount(a[0]));
-window.ethereum?.on?.("chainChanged", (c: string) => { state.walletChain = Number(c); updateNet(); renderButton(); });
+try {
+  window.ethereum?.on?.("accountsChanged", (a: string[]) => setAccount(a[0]));
+  window.ethereum?.on?.("chainChanged", (c: string) => { state.walletChain = Number(c); updateNet(); renderButton(); });
+} catch { /* ignore wallets without events */ }
 
 // keep the quote fresh while the user is looking at it
 window.setInterval(() => {
-  if (state.busy) return;
+  if (state.busy || state.quoting) return;
   if (state.tammPlan) { if (Date.now() - state.tammAt > 20_000) requestQuote(0); return; }
   if (!state.quote) return;
   if (state.quote.expiresAtMs - Date.now() < 5_000) requestQuote(0);
@@ -595,14 +724,18 @@ window.setInterval(() => {
 state.tokens = buildTokenList(state.pools, state.tokensMeta);
 state.to = (state.tokens.find((t) => t.address.toLowerCase() === TAMM_ADDRESS.toLowerCase()) ?? state.tokens.find((t) => t.routable && t.symbol === "GIWA") ?? state.tokens.find((t) => t.routable && t.address !== NATIVE) ?? state.tokens[1]!).address;
 renderSlippage(); renderAll();
+// Boot: nothing here waits on the wallet, and the pool scan never sits in front of a quote.
+void silentReconnect();
+if (state.amount) requestQuote(0);
 (async () => {
   await buildRoutes();
-  await checkTamm();
-  if (await syncNewPools()) await buildRoutes();
-  state.tokens = buildTokenList(state.pools, state.tokensMeta); renderAll();
-  // silently reconnect if the wallet already authorised this site
-  try {
-    const accts = (await window.ethereum?.request({ method: "eth_accounts" })) as string[] | undefined;
-    if (accts?.length) { state.walletChain = Number(await window.ethereum!.request({ method: "eth_chainId" })); setAccount(accts[0]); }
-  } catch { /* ignore */ }
+  // background, on its own RPC lane
+  void (async () => {
+    await checkTamm();
+    if (await syncNewPools()) {
+      const { routes } = await createRouteClient(publicClient, state.pools, state.tokensMeta).catch(() => ({ routes: null }));
+      if (routes) state.routes = routes;
+    }
+    state.tokens = buildTokenList(state.pools, state.tokensMeta); renderAll();
+  })();
 })();

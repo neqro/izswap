@@ -20,6 +20,11 @@ It was built for the **Ammora Season 2 Builder mission**: ship an exchange built
 - Slippage setting (0.5% / **1% default** / 2% / custom up to 10%).
 - Swap button that prepares and executes through the SDK with exact approvals and simulation before sending. Every step links to the explorer.
 - Plain-English error messages for SDK error codes, wallet rejections, low balances and RPC rate limits.
+- Quotes always read from the public GIWA RPC (never the wallet provider) through one shared ~14 req/s budget with a
+  high-priority lane for quotes and a low lane for the background pool scan. Input is debounced, stale requests are
+  discarded, every quote has a 15 s timeout, and an amount a curve cannot fill gets a "max that fills now" estimate.
+- Wallet: silent reconnect with `eth_accounts`, one in-flight `eth_requestAccounts` (no MetaMask -32001), and wallet
+  errors shown on their own line so they never block quoting.
 - Testnet banner, faucet and bridge links, and a "Built with the Ammora SDK" footer.
 
 ## How it uses the Ammora SDK
@@ -88,6 +93,8 @@ Read-only checks against the live GIWA Sepolia RPC (they never sign or send anyt
 
 ```bash
 npm run verify:quote     # real quotes through the same code path as the UI
+npm run time:quotes      # read-only timing of ETH <-> tAMM plans (0.0001 / 0.01 / 0.1 / 1 ETH, 1000 tAMM)
+npm run time:routes      # read-only timing of route-client build, pool scan and ETH -> GIWA quotes
 npm run pools:snapshot   # refresh src/data/pools.json (re-run until it prints DONE)
 ```
 

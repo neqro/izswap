@@ -24,7 +24,7 @@ const CACHE = process.env.IZSWAP_SCAN_CACHE ?? "/tmp/izswap-snapshot-cache.json"
 const OUT = new URL("../src/data/pools.json", import.meta.url);
 const BUDGET_MS = Number(process.env.IZSWAP_BUDGET_MS ?? "100000");
 const deadline = Date.now() + BUDGET_MS;
-const client = createPublicClient({ chain: giwaSepolia, transport: pacedHttp(RPC_URL, 70) });
+const client = createPublicClient({ chain: giwaSepolia, transport: pacedHttp(RPC_URL) });
 
 type Cache = { next: string; end: string; windows: string[]; pools: SnapshotPool[]; poolsDone: number; tokens: Record<string, SnapshotToken>; registryDone: boolean };
 const fresh = (): Cache => {
