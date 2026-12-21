@@ -4,7 +4,7 @@
 
 IzSwap is a small, static, single-page token swap for **GIWA Sepolia** (chain ID `91342`).
 Every quote, approval and swap is built in the browser by the
-[Ammora SDK](https://www.npmjs.com/package/@ammora-protocol/sdk) (`@ammora-protocol/sdk@0.3.10`, pinned exactly)
+[Ammora SDK](https://www.npmjs.com/package/@ammora-protocol/sdk) (`@ammora-protocol/sdk@0.4.4`, pinned exactly)
 and signed by the user in their own wallet. No backend, no API keys, no private keys, no custody.
 
 It was built for the **Ammora Season 2 Builder mission**: ship an exchange built with the Ammora SDK.

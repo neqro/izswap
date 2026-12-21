@@ -106,7 +106,7 @@ if (cache.registryDone) {
   const snapshot: PoolSnapshot = {
     chainId: giwaSepoliaAutoRoute.chainId,
     slot: giwaSepoliaAutoRoute.slot,
-    sdkVersion: "0.3.10",
+    sdkVersion: "0.4.4",
     scannedToBlock: cache.end,
     generatedAt: new Date().toISOString(),
     pools: cache.pools,
