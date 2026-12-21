@@ -25,7 +25,7 @@ declare global {
   interface Window { ethereum?: EIP1193Provider & { on?: (e: string, f: (...a: any[]) => void) => void } }
 }
 
-const SDK_VERSION = "0.3.10";
+const SDK_VERSION = "0.4.4";
 const snapshot = snapshotJson as unknown as PoolSnapshot;
 /**
  * All reads go to GIWA's public RPC, never to the wallet provider. Two independent lanes:
