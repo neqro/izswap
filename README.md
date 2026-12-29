@@ -26,6 +26,12 @@ It was built for the **Ammora Season 2 Builder mission**: ship an exchange built
 - Wallet: silent reconnect with `eth_accounts`, one in-flight `eth_requestAccounts` (no MetaMask -32001), and wallet
   errors shown on their own line so they never block quoting.
 - Testnet banner, faucet and bridge links, and a "Built with the Ammora SDK" footer.
+- **Launchpad tab** (Ammora Builder Program): register your own launch Config with a 1% / 1.5% / 2% owner-fee preset
+  (economics cloned from the reviewed test profile, Config #10; Partner fee/leftover/LP recipients = your wallet),
+  launch tokens on a bonding curve, buy/sell curves through the Swap tab, and watch graduation progress with a
+  permissionless migration preview. Every transaction is planned, simulated and shown as a preview before signing.
+  Verify read-only with `npx tsx scripts/verify-launchpad.ts` (simulates registration at all fee presets, a token
+  launch, and a live curve read; sends nothing).
 
 ## How it uses the Ammora SDK
 
