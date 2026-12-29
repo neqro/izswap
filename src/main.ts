@@ -19,6 +19,7 @@ import { discoverSince, isAggregationToken, isCurveRegistered, readTokenMeta, ty
 import { createRouteClient, executeSwap, NATIVE, quote as getQuote } from "./lib/swap.ts";
 import { buildTokenList, TAMM_ADDRESS, type UiToken } from "./lib/tokens.ts";
 import { executeTamm, planTamm, TAMM_ROUTER, TAMM_V5_POOL, type TammPlan, type TammStatus } from "./lib/tamm-v5.ts";
+import { LAUNCH, OWNER_FEE_PRESETS, previewCreateLaunch, previewMigrate, previewRegisterConfig, readCurve, type LaunchpadPreview } from "./lib/launchpad.ts";
 import snapshotJson from "./data/pools.json";
 
 declare global {
@@ -121,8 +122,12 @@ $("app").innerHTML = `
     <button class="btn" id="connectBtn">Connect wallet</button>
   </div>
 </header>
+<nav class="tabs">
+  <button class="tab on" id="tabSwap">⇄ Swap</button>
+  <button class="tab" id="tabLaunch">🚀 Launchpad</button>
+</nav>
 <main>
-  <section class="card">
+  <section class="card" id="swapCard">
     <div class="card-head"><h2>Swap</h2><button class="icon-btn" id="refreshBtn" title="Refresh quote">↻ Refresh</button></div>
     <div class="field">
       <div class="field-top"><span>You pay</span><span id="fromBal"></span></div>
@@ -146,6 +151,41 @@ $("app").innerHTML = `
     <button class="btn swap-btn" id="swapBtn" disabled>Loading Ammora routes…</button>
     <div class="msg" id="msg"></div>
     <div class="msg" id="walletMsg"></div>
+  </section>
+  <section class="card" id="launchCard" hidden>
+    <div class="card-head"><h2>Launchpad</h2><span class="badge">Ammora Builder · testnet</span></div>
+    <p class="muted lp-intro">Run your own launchpad on GIWA Sepolia: register a launch Config with your owner fee,
+    launch tokens on a bonding curve, trade them here, and graduate to a liquidity pool.
+    Every step is previewed and signed in your own wallet. No custody, testnet value $0.</p>
+
+    <h3 class="lp-h">1 · Operator Config <span class="muted">(once)</span></h3>
+    <div class="row"><span>Owner fee</span><span class="slip" id="lpFee"></span></div>
+    <div class="row"><span>Registered Config</span><span id="lpConfigState" class="muted">none yet</span></div>
+    <button class="btn swap-btn" id="lpRegisterBtn">Preview Config registration</button>
+
+    <h3 class="lp-h">2 · Launch a token</h3>
+    <div class="lp-grid">
+      <label>Name<input id="lpName" placeholder="Iz Token" maxlength="48" autocomplete="off" /></label>
+      <label>Symbol<input id="lpSymbol" placeholder="IZT" maxlength="12" autocomplete="off" /></label>
+      <label class="wide">Metadata URI<input id="lpMeta" placeholder="https://…/metadata.json" autocomplete="off" /></label>
+      <label>Config ID<input id="lpConfigId" placeholder="from step 1" inputmode="numeric" autocomplete="off" /></label>
+    </div>
+    <button class="btn swap-btn" id="lpCreateBtn">Preview token launch</button>
+
+    <div class="details" id="lpPreview" hidden>
+      <div class="row"><span><b>Transaction plan</b></span><span class="muted">review before signing</span></div>
+      <div id="lpPreviewLines"></div>
+      <button class="btn swap-btn" id="lpConfirmBtn">Confirm in wallet</button>
+      <button class="icon-btn" id="lpCancelBtn">Cancel</button>
+    </div>
+    <div class="msg" id="lpMsg"></div>
+
+    <h3 class="lp-h">3 · Bonding curves & graduation</h3>
+    <p class="muted lp-intro">Live launch curves discovered by the SDK. Buy/sell routes through the Swap tab;
+    open a curve for its graduation progress.</p>
+    <input id="lpSearch" placeholder="Search symbol or paste curve/token address" autocomplete="off" />
+    <div class="lp-list" id="lpList"></div>
+    <div class="details" id="lpCurve" hidden></div>
   </section>
   <aside class="side">
     <div class="card">
@@ -719,6 +759,152 @@ window.setInterval(() => {
   if (state.quote.expiresAtMs - Date.now() < 5_000) requestQuote(0);
   else renderQuote();
 }, 3_000);
+
+// ---------------------------------------------------------------- launchpad tab
+const lp = {
+  feeBps: Number(localStorage.getItem("izswap.launchpad.ownerFeeBps") ?? 150),
+  configId: localStorage.getItem("izswap.launchpad.configId") ?? "",
+  pending: null as (LaunchpadPreview & { after?: (h: string) => Promise<string> }) | null,
+  busy: false,
+};
+const lpMsg = (kind: "err" | "info" | "ok" | "", html = "") => {
+  const m = $("lpMsg"); m.className = `msg ${kind ? `${kind} show` : ""}`; m.innerHTML = html;
+};
+const showTab = (launch: boolean) => {
+  $("swapCard").hidden = launch; $("launchCard").hidden = !launch;
+  $("tabSwap").classList.toggle("on", !launch); $("tabLaunch").classList.toggle("on", launch);
+  if (launch) renderLpList();
+};
+$("tabSwap").onclick = () => showTab(false);
+$("tabLaunch").onclick = () => showTab(true);
+
+const renderLpFee = () => {
+  $("lpFee").innerHTML = OWNER_FEE_PRESETS.map((b) =>
+    `<button data-fee="${b}" class="${lp.feeBps === b ? "on" : ""}">${b / 100}%</button>`).join("");
+  $("lpConfigState").textContent = lp.configId ? `#${lp.configId} (this browser)` : "none yet";
+  const input = $("lpConfigId") as HTMLInputElement;
+  if (lp.configId && !input.value) input.value = lp.configId;
+};
+$("lpFee").onclick = (e) => {
+  const b = (e.target as HTMLElement).closest("button[data-fee]") as HTMLElement | null;
+  if (!b) return; lp.feeBps = Number(b.dataset.fee); renderLpFee();
+};
+
+const requireWallet = async (): Promise<boolean> => {
+  if (!state.account || !state.wallet) { await connect(); if (!state.account) { lpMsg("err", "Connect your wallet first."); return false; } }
+  if (state.walletChain !== CHAIN_ID) {
+    try { await ensureChain(); updateNet(); } catch (e) { lpMsg("err", esc(friendlyError(e))); return false; }
+  }
+  return true;
+};
+
+const showLpPreview = (p: LaunchpadPreview & { after?: (h: string) => Promise<string> }) => {
+  lp.pending = p;
+  $("lpPreviewLines").innerHTML = p.lines.map((l) => `<div class="row"><span class="mono lp-line">${esc(l)}</span></div>`).join("");
+  $("lpPreview").hidden = false;
+  lpMsg("info", "Preview ready. Nothing is sent until you confirm in your wallet.");
+};
+$("lpCancelBtn").onclick = () => { lp.pending = null; $("lpPreview").hidden = true; lpMsg(""); };
+$("lpConfirmBtn").onclick = async () => {
+  if (!lp.pending || lp.busy) return;
+  lp.busy = true; ($("lpConfirmBtn") as HTMLButtonElement).disabled = true;
+  try {
+    lpMsg("info", "Confirm in your wallet…");
+    const hash = await lp.pending.send();
+    lpMsg("info", `Sent ${tx(hash)} · waiting for confirmation…`);
+    const extra = lp.pending.after ? await lp.pending.after(hash) : "";
+    lp.configId = localStorage.getItem("izswap.launchpad.configId") ?? lp.configId;
+    renderLpFee();
+    lpMsg("ok", `✅ Confirmed. Transaction: ${tx(hash)}${extra}`);
+    $("lpPreview").hidden = true; lp.pending = null;
+  } catch (e) { lpMsg("err", esc(friendlyError(e))); }
+  finally { lp.busy = false; ($("lpConfirmBtn") as HTMLButtonElement).disabled = false; }
+};
+
+$("lpRegisterBtn").onclick = async () => {
+  if (!(await requireWallet())) return;
+  lpMsg("info", "<span class=\"spin\"></span> Reading template Config and simulating registration…");
+  try {
+    const p = await previewRegisterConfig(publicClient, state.wallet!, state.account!, lp.feeBps);
+    showLpPreview({ ...p, after: async () => `<br>Config <b>#${esc(localStorage.getItem("izswap.launchpad.configId") ?? "?")}</b> registered. You can launch tokens under it below.` });
+  } catch (e) { lpMsg("err", esc(friendlyError(e))); }
+};
+
+$("lpCreateBtn").onclick = async () => {
+  if (!(await requireWallet())) return;
+  const name = ($("lpName") as HTMLInputElement).value.trim();
+  const symbol = ($("lpSymbol") as HTMLInputElement).value.trim().toUpperCase();
+  const meta = ($("lpMeta") as HTMLInputElement).value.trim();
+  const cfgRaw = ($("lpConfigId") as HTMLInputElement).value.trim();
+  if (!name || !symbol) return lpMsg("err", "Enter a token name and symbol.");
+  if (!/^\d+$/.test(cfgRaw)) return lpMsg("err", "Enter the Config ID from step 1 (register a Config first if you have none).");
+  lpMsg("info", "<span class=\"spin\"></span> Reading Config and simulating the launch…");
+  try {
+    const p = await previewCreateLaunch(publicClient, state.wallet!, state.account!, BigInt(cfgRaw), name, symbol, meta);
+    showLpPreview({ ...p, after: async (h) => {
+      const r = await p.onReceipt(h as `0x${string}`);
+      return `<br>Token ${addr(r.token)} · Curve ${addr(r.curve)}<br>Trade it from the curve list below or the Swap tab.`;
+    } });
+  } catch (e) { lpMsg("err", esc(friendlyError(e))); }
+};
+
+const curvePools = () => state.pools.filter((p) => p.model === "dbc");
+const renderLpList = () => {
+  const q = ($("lpSearch") as HTMLInputElement).value.trim().toLowerCase();
+  const rows = curvePools()
+    .map((p) => ({ p, t: state.tokensMeta[p.baseToken.toLowerCase()] }))
+    .filter(({ p, t }) => !q || t?.symbol.toLowerCase().includes(q) || t?.name.toLowerCase().includes(q) || p.pool.toLowerCase() === q || p.baseToken.toLowerCase() === q)
+    .slice(0, 40);
+  $("lpList").innerHTML = rows.length ? rows.map(({ p, t }) => `
+    <div class="lp-item">
+      ${icon(t ? { address: p.baseToken, symbol: t.symbol, name: t.name, decimals: t.decimals, routable: !!p.registered } as UiToken : undefined)}
+      <span class="t-main"><div class="t-sym">${esc(t?.symbol ?? short(p.baseToken))} ${p.registered ? "" : '<span class="badge warn">not registered</span>'}</div>
+      <div class="t-name">${esc(t?.name ?? "")} · curve ${short(p.pool)}</div></span>
+      <button class="icon-btn" data-lp-buy="${p.baseToken}">Buy</button>
+      <button class="icon-btn" data-lp-sell="${p.baseToken}">Sell</button>
+      <button class="icon-btn" data-lp-curve="${p.pool}">Graduation</button>
+    </div>`).join("")
+    : `<p class="muted" style="padding:12px">No bonding curve matches.</p>`;
+};
+$("lpSearch").oninput = renderLpList;
+$("lpList").onclick = async (e) => {
+  const el = e.target as HTMLElement;
+  const buy = el.closest("[data-lp-buy]") as HTMLElement | null;
+  const sell = el.closest("[data-lp-sell]") as HTMLElement | null;
+  const curveBtn = el.closest("[data-lp-curve]") as HTMLElement | null;
+  if (buy || sell) {
+    const token = (buy?.dataset.lpBuy ?? sell?.dataset.lpSell) as Address;
+    if (buy) { state.from = NATIVE; state.to = token; } else { state.from = token; state.to = NATIVE; }
+    showTab(false); renderAll(); refreshBalances(); requestQuote(0);
+    return;
+  }
+  if (!curveBtn) return;
+  const curve = curveBtn.dataset.lpCurve as Address;
+  const box = $("lpCurve"); box.hidden = false;
+  box.innerHTML = `<div class="row"><span>Curve ${addr(curve)}</span><span><span class="spin"></span> reading…</span></div>`;
+  try {
+    const v = await readCurve(publicClient, curve);
+    const pct = Math.min(100, v.progressBps / 100);
+    box.innerHTML = `
+      <div class="row"><span><b>Graduation</b></span><span>${esc(v.statusLabel)}</span></div>
+      <div class="lp-bar"><div style="width:${pct.toFixed(2)}%"></div></div>
+      <div class="row"><span>Progress</span><span>${pct.toFixed(2)}% · ${fmt(v.quoteReserve, 18, 8)} / ${fmt(v.migrationQuoteThreshold, 18, 8)} WETH</span></div>
+      <div class="row"><span>Curve fee now</span><span>${v.currentFeeBps / 100}%</span></div>
+      <div class="row"><span>Config</span><span>#${v.configId} · Partner ${addr(v.partnerRecipient)}</span></div>
+      <div class="row"><span>Creator</span><span>${addr(v.creator)}</span></div>
+      ${v.migrated ? `<div class="row"><span>Canonical pool</span><span>${addr(v.canonicalPool)}</span></div>` : ""}
+      ${v.ready && !v.migrated ? `<button class="btn swap-btn" id="lpMigrateBtn">Preview migration</button>` : ""}`;
+    const mig = document.getElementById("lpMigrateBtn");
+    if (mig) mig.onclick = async () => {
+      if (!(await requireWallet())) return;
+      try { showLpPreview(await previewMigrate(publicClient, state.wallet!, state.account!, curve)); }
+      catch (err) { lpMsg("err", esc(friendlyError(err))); }
+    };
+  } catch (err) {
+    box.innerHTML = `<div class="row"><span>Curve ${addr(curve)}</span><span>${esc(friendlyError(err))}</span></div>`;
+  }
+};
+renderLpFee();
 
 // ---------------------------------------------------------------- boot
 state.tokens = buildTokenList(state.pools, state.tokensMeta);
